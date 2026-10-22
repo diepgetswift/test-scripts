@@ -13,6 +13,14 @@ duplicate prefix location would make `nginx -t` fail).
 No backup is written; the original content is kept in memory and restored
 automatically if `nginx -t` fails. Nothing is reloaded automatically.
 
+If the shared snippet /etc/nginx/snippets/dbp-deny-rules.conf exists, it is
+edited instead of the files in sites-enabled (the snippet is included inside
+every server{} block). In that mode:
+  - the hidden-files rule is skipped if the snippet already has one
+    (e.g. `location ~ /\. { ... }`)
+  - if the snippet already has a `/files/` location, the dump / PHP deny
+    rules are nested into that existing block instead of adding a new one
+
 Usage:
     sudo python3 scripts/block_sql_dump_files.py [--dry-run]
 """
@@ -22,6 +30,7 @@ import glob
 import os
 import re
 import sys
+import textwrap
 
 MARKER = "sql dump / files security block"
 DOTFILE_MARKER = "hidden files security block"
@@ -45,6 +54,26 @@ BLOCK_TEMPLATE = r"""
         try_files $uri =404;
     }}
 """
+
+# rules nested into an existing `location /files/ { ... }` of the snippet
+FILES_NESTED_TEMPLATE = r"""
+    # {marker} (auto-inserted {ts})
+    location ~* \.(sql|sql\.gz|sql\.zip|sql\.bz2|dump|bak)$ {{ deny all; }}
+    location ~* \.(php[0-9]?|phtml|phar|pht|phps)(/|$) {{
+        deny all;
+    }}
+"""
+
+# top-level dump rule for the snippet, used when it already defines /files/
+DUMP_TEMPLATE = r"""
+# {marker} (auto-inserted {ts})
+location ~* \.(sql|sql\.gz|sql\.zip|sql\.bz2|dump|bak)$ {{
+    deny all;
+}}
+"""
+
+# an existing hidden-files rule such as `location ~ /\. {` or `location ~ /\.(?!well-known) {`
+DOTFILE_LOCATION_RE = re.compile(r"^\s*location\s+~\*?\s+/\\\.", re.M)
 
 # an existing `location /files/`, `location ^~ /files/`, `location = /files/` ...
 FILES_LOCATION_RE = re.compile(r"^\s*location\s+(\^~\s+|=\s+)?/files/?\s*\{", re.M)
@@ -167,15 +196,92 @@ def process_file(path, dry_run):
     return f"updated ({touched} server block(s): {added}{note})", text
 
 
+def process_snippet(path, dry_run):
+    """Edit the shared deny-rules snippet in place (it holds location-level
+    directives, no server{} block). Return (result message, original text or
+    None if not written)."""
+    with open(path, "r") as f:
+        text = f.read()
+
+    need_dotfile = DOTFILE_MARKER not in text and not DOTFILE_LOCATION_RE.search(text)
+    need_main = MARKER not in text
+    if not need_dotfile and not need_main:
+        return "skipped (already present)", None
+
+    ts = datetime.datetime.now().isoformat(timespec="seconds")
+    new_text = text
+    added = []
+
+    if need_main:
+        files_loc = FILES_LOCATION_RE.search(new_text)
+        if files_loc:
+            # nest the rules right after the opening brace of the existing
+            # /files/ block, then add the dump rule for the rest of the site
+            idx = files_loc.end()
+            nested = FILES_NESTED_TEMPLATE.format(marker=MARKER + " (/files/)", ts=ts)
+            new_text = new_text[:idx] + nested + new_text[idx:]
+            new_text = new_text.rstrip("\n") + "\n" + DUMP_TEMPLATE.format(marker=MARKER, ts=ts)
+            added.append("sql dump (+ nested into existing /files/)")
+        else:
+            block = textwrap.dedent(BLOCK_TEMPLATE.format(marker=MARKER, ts=ts))
+            new_text = new_text.rstrip("\n") + "\n" + block
+            added.append("sql dump / files")
+
+    if need_dotfile:
+        # prepend so it is matched before any other regex location
+        block = textwrap.dedent(DOTFILE_TEMPLATE.format(marker=DOTFILE_MARKER, ts=ts))
+        new_text = block.lstrip("\n") + "\n" + new_text
+        added.append("hidden files")
+
+    if dry_run:
+        return f"would update ({', '.join(added)})", None
+
+    with open(path, "w") as f:
+        f.write(new_text)
+
+    return f"updated ({', '.join(added)})", text
+
+
+def validate_or_restore(originals):
+    print("\nValidating with `nginx -t`...")
+    rc = os.system("nginx -t")
+    if rc != 0:
+        for path, original in originals.items():
+            with open(path, "w") as f:
+                f.write(original)
+            print(f"restored {path}")
+        sys.exit("\nnginx -t FAILED. All changed files were restored to their "
+                  "original content. Nginx was NOT reloaded.")
+    print("\nConfig OK. Nginx was NOT reloaded automatically.")
+    print("Reload when ready with: sudo systemctl reload nginx")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sites-enabled", default="/etc/nginx/sites-enabled")
+    ap.add_argument("--snippet", default="/etc/nginx/snippets/dbp-deny-rules.conf")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
     if os.geteuid() != 0 and not args.dry_run:
         sys.exit("Run this with sudo (writing to /etc/nginx requires root). "
                   "Use --dry-run to preview without sudo.")
+
+    if os.path.isfile(args.snippet):
+        snippet = os.path.realpath(args.snippet)
+        result, original = process_snippet(snippet, args.dry_run)
+        print(f"{args.snippet}: {result}")
+
+        name = os.path.basename(args.snippet)
+        including = [e for e in sorted(glob.glob(os.path.join(args.sites_enabled, "*")))
+                     if os.path.isfile(e) and name in open(e).read()]
+        print(f"{len(including)} site config(s) in {args.sites_enabled} include {name}.")
+        if not including:
+            print(f"WARNING: no site includes {name}; the rules will have no effect.")
+
+        if original is not None:
+            validate_or_restore({snippet: original})
+        return
 
     entries = sorted(glob.glob(os.path.join(args.sites_enabled, "*")))
     if not entries:
@@ -202,17 +308,7 @@ def main():
     print(f"\n{touched} file(s) {'would be' if args.dry_run else ''} updated out of {len(seen_targets)} unique config file(s).")
 
     if not args.dry_run and touched:
-        print("\nValidating with `nginx -t`...")
-        rc = os.system("nginx -t")
-        if rc != 0:
-            for path, original in originals.items():
-                with open(path, "w") as f:
-                    f.write(original)
-                print(f"restored {path}")
-            sys.exit("\nnginx -t FAILED. All changed files were restored to their "
-                      "original content. Nginx was NOT reloaded.")
-        print("\nConfig OK. Nginx was NOT reloaded automatically.")
-        print("Reload when ready with: sudo systemctl reload nginx")
+        validate_or_restore(originals)
 
 
 if __name__ == "__main__":
